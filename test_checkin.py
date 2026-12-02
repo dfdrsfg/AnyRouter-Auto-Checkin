@@ -58,7 +58,14 @@ class CheckinTests(unittest.TestCase):
         self.session.post.return_value = response(payload={"success": True})
         self.assertTrue(app.do_check_in(self.session, self.headers))
         self.session.post.assert_called_once()
+        self.assertEqual(self.session.post.call_args.args[0], f"{app.SITE_URL}/api/user/checkin")
         self.assertEqual(self.session.post.call_args.kwargs["headers"]["Authorization"], "Bearer test-token")
+
+    def test_turnstile_requirement_is_not_bypassed_or_retried(self):
+        self.session.post.return_value = response(payload={"success": False, "message": "Turnstile verification required"})
+        with self.assertRaisesRegex(app.CheckinError, "未绕过、未重试"):
+            app.do_check_in(self.session, self.headers)
+        self.session.post.assert_called_once()
 
     def test_already_checked_is_success(self):
         self.session.post.return_value = response(payload={"success": False, "message": "今日已签到"})

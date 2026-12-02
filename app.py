@@ -137,7 +137,7 @@ def get_user_info(session: requests.Session, headers: dict) -> dict:
 
 def do_check_in(session: requests.Session, headers: dict) -> bool:
     """只发起一次签到 POST；失败或结果不明时绝不自动重试。"""
-    url = f"{SITE_URL}/api/user/sign_in"
+    url = f"{SITE_URL}/api/user/checkin"
     checkin_headers = {**headers, "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest"}
     try:
         resp = session.post(url, headers=checkin_headers, timeout=30)
@@ -148,7 +148,9 @@ def do_check_in(session: requests.Session, headers: dict) -> bool:
 
     log("INFO", f"签到接口响应: HTTP {resp.status_code}")
     if resp.status_code in (401, 403):
-        raise CheckinError(f"签到接口 HTTP {resp.status_code}：认证或访问被拒绝；未重试")
+        if resp.status_code == 403:
+            raise CheckinError("签到接口 HTTP 403：访问被拒绝，可能需要 Turnstile 等交互验证；未绕过、未重试")
+        raise CheckinError("签到接口 HTTP 401：认证被拒绝；未重试")
     if resp.status_code != 200:
         raise CheckinError(f"签到接口 HTTP {resp.status_code}：未确认成功，请先在站点核对，勿重试")
     try:
@@ -163,6 +165,9 @@ def do_check_in(session: requests.Session, headers: dict) -> bool:
         log("INFO", "今日已签到过")
         return True
     if result.get("success") is False:
+        verification_keywords = ("turnstile", "captcha", "人机验证", "人机校验", "请先验证", "验证失败")
+        if any(keyword in error_msg.lower() for keyword in verification_keywords):
+            raise CheckinError("签到接口要求 Turnstile/交互验证；未绕过、未重试，请先在站点完成正常验证")
         raise CheckinError("签到接口返回失败；未重试")
     if result.get("success") is True or (type(result.get("ret")) is int and result["ret"] == 1) or (type(result.get("code")) is int and result["code"] == 0):
         log("INFO", "签到成功")
