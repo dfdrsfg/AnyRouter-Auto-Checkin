@@ -1,27 +1,28 @@
-## 🚀 Anyrouter 自动签到领额度（GitHub Actions）
+## Anyrouter 自动签到（GitHub Actions）
 
-这是一个基于 GitHub Actions 的自动化脚本，用于定时登录自动续期 [anyrouter](https://anyrouter.top) 服务。
+每天 UTC 02:00（北京时间 10:00）运行，也可在 Actions 中手动运行。服务端认证或签到失败时，工作流会显示失败；Telegram 通知为可选项。
 
-━━━━━━━━━━━━━━━━━━━━━━
+### 配置 Secrets
 
-### 🔐 Secrets 配置说明
+在仓库 **Settings → Secrets and variables → Actions** 中配置：
 
-| Secret 名称         | 是否必填 | 说明                                              |
-|---------------------|----------|---------------------------------------------------|
-| USER_ID            | ✅ 必填  | 用户ID,登录后右上角个人设置里进去就看到ID了,一般是6位数      |
-| SESSION            | ✅ 必填  | SESSION 在cookie里获取，获取方式见下图，30天手动更新一下secret|
-| TG_BOT_TOKEN       | ❌ 可选  | Telegram Bot Token（用于发送通知）                     |
-| TG_CHAT_ID         | ❌ 可选  | Telegram Chat ID（接收通知的用户或群组 ID）             |
+| 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `USER_ID` | 是 | AnyRouter 用户 ID，必须与下面的会话属于同一账号。 |
+| `SESSION` | 是 | 登录 `https://anyrouter.top` 后，在浏览器开发者工具的 Application/Storage → Cookies 中找到 **`session` 的值**；只复制值，不要包含 `session=` 或整个 Cookie 请求头。 |
+| `TG_BOT_TOKEN` | 否 | Telegram Bot Token；与 `TG_CHAT_ID` 同时设置才会发送通知。 |
+| `TG_CHAT_ID` | 否 | Telegram 接收方或群组 ID。 |
 
-━━━━━━━━━━━━━━━━━━━━━━
+不要把 Cookie、Token 或密码提交到代码或截图中。Cookie 可能失效或被服务端撤销；脚本不会自动续期或自动修改 Secret。
 
-## 部署步骤
-1：fork 本项目，在actions菜单允许工作流
+### 运行和排错
 
-2：在`setting`➡`secrets and variables`➡`Actions` 里添加上方必填的secrets
+1. 在 Actions 页面启用工作流并手动运行一次。
+2. 如 `/api/user/self` 返回 **HTTP 401**，先重新登录 AnyRouter，获取新的 `session` Cookie 值，并更新仓库的 `SESSION` Secret，同时核对 `USER_ID` 是否属于同一账号。原始 401 只能说明认证被拒绝，不能单凭错误信息断定原因或网站已改用 Bearer Token。
+3. 若新 Cookie 仍失败，检查站点是否修改了认证或接口，以及是否受到防护拦截。403、非 JSON 响应、网络错误和服务端错误分别查看 Actions 日志，不能一概判断为 Cookie 过期。
+4. 在 Actions 手动重跑，确认脚本的签到结果；若签到请求超时，先在网站确认当日状态，不要盲目重复。
 
-3：去actions菜单手动试运行工作流
+签到成功与“今日已签到”均视为成功；其余未确认成功的响应会使工作流失败。工作流不再删除旧运行记录，方便排查。
 
-### SESSION_TOKEN 获取
-登录你的账号,按F12或页面空白处 右键➡检查➡选择应用程序或appcations 找到对应的字段点击获取对应的值，详情如图
-<img width="1200" height="600" alt="image" src="https://github.com/user-attachments/assets/93c9bc86-0853-40ef-8f3f-c9322d879e87" />
+原 Cookie 位置示例：
+<img width="1200" height="600" alt="浏览器 Cookie 位置示例" src="https://github.com/user-attachments/assets/93c9bc86-0853-40ef-8f3f-c9322d879e87" />

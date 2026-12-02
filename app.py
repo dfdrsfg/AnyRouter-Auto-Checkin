@@ -3,22 +3,20 @@
 import os
 import sys
 import base64
-import json
 import time
-import subprocess
+import html
 import requests
-import traceback
 from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
 
-# 环境变量配置(私库可直接在双引号内填写,session建议填写secrets,需要自动更新)
-USER_ID      = os.getenv("USER_ID") or ""  # 用户ID,必填,登录后右上角个人设置里进去就看到ID了,一般是6位数
-SESSION      = os.getenv("SESSION") or ""  # session必填,登录后F12或右键检查菜单进去,选择应用程序或Appcations栏,找到cookie,右边找到session的值
+# 配置信息应放在环境变量或 GitHub Secrets 中，切勿写入仓库
+USER_ID      = (os.getenv("USER_ID") or "").strip()  # 用户ID,必填,登录后右上角个人设置里进去就看到ID了,一般是6位数
+SESSION      = (os.getenv("SESSION") or "").strip()  # session必填,登录后F12或右键检查菜单进去,选择应用程序或Appcations栏,找到cookie,右边找到session的值
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN") or ""  # Telegram bot token,不需要通知可以留空
 TG_CHAT_ID   = os.getenv("TG_CHAT_ID") or ""    # Telegram chat id
 
 SITE_URL = "https://anyrouter.top"
-SESSION_TTL_DAYS = 30  # Session 有效期 30 天，剩余 < 3 天则更新
+SESSION_TTL_DAYS = 30  # 仅供参考，实际有效期由服务端决定
 SESSION_THRESHOLD_DAYS = 3
 QUOTA_PER_DOLLAR = 500000 
 WAF_COOKIE_NAMES = ["acw_tc", "cdn_sec_tc", "acw_sc__v2"]
@@ -67,7 +65,11 @@ def check_session_expiry(session_value: str):
         log("WARN", "无法解码 Session 时间戳，跳过期检查")
         return None, False
 
-    created_time = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    try:
+        created_time = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        log("WARN", "Session 时间戳无效，有效期未知")
+        return None, False
     expiry_time = created_time + timedelta(days=SESSION_TTL_DAYS)
     now = datetime.now(tz=timezone.utc)
 
@@ -87,30 +89,6 @@ def check_session_expiry(session_value: str):
 
     return remaining_days, need_update
 
-def update_github_secret(secret_name: str, new_value: str) -> bool:
-    """通过 gh CLI 更新 GitHub Actions Secret"""
-    if not new_value:
-        log("WARN", f"跳过更新 {secret_name}：新值为空")
-        return False
-
-    masked = new_value[:4] + "..." + new_value[-4:] if len(new_value) > 8 else "***"
-    log("INFO", f"🔄 更新 Secret: {secret_name} (新值: {masked})")
-
-    try:
-        proc = subprocess.run(
-            ["gh", "secret", "set", secret_name, "--body", new_value],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-        if proc.returncode == 0:
-            log("INFO", f"✅ {secret_name} 更新成功")
-            return True
-        else:
-            log("ERROR", f"更新失败: {proc.stderr.strip()}")
-            return False
-    except Exception as e:
-        log("ERROR", f"异常: {e}")
-        return False
-
 def send_telegram(message: str) -> bool:
     """发送 Telegram 消息"""
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -129,8 +107,9 @@ def send_telegram(message: str) -> bool:
         resp.raise_for_status()
         log("INFO", "Telegram 消息发送成功")
         return True
-    except Exception as e:
-        log("ERROR", f"Telegram 发送失败: {e}")
+    except requests.RequestException as e:
+        # 请求 URL 中含 bot token，不输出异常或完整 URL。
+        log("ERROR", f"Telegram 发送失败: {type(e).__name__}")
         return False
 
 # WAF Cookie 获取
@@ -198,7 +177,6 @@ def build_headers() -> dict:
         ),
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "gzip, deflate, br, zstd",
         "Referer": SITE_URL,
         "Origin": SITE_URL,
         "Connection": "keep-alive",
@@ -208,81 +186,68 @@ def build_headers() -> dict:
         "new-api-user": USER_ID,
     }
 
-def get_user_info(session: requests.Session, headers: dict) -> dict | None:
-    """
-    通过 /api/user/self 接口获取用户信息。
-    返回:
-      {
-        "quota": int,           # 剩余 quota
-        "used_quota": int,      # 已使用 quota
-        "username": str,        # 用户名
-        "id": int,              # 用户 ID
-        "raw": dict,            # 原始数据
-      }
-    """
+class CheckinError(Exception):
+    """不包含凭据、可安全写入日志和通知的错误。"""
+
+
+def get_user_info(session: requests.Session, headers: dict) -> dict:
+    """获取用户信息；区分认证失败、服务端错误和非 JSON 响应。"""
     url = f"{SITE_URL}/api/user/self"
     try:
         resp = session.get(url, headers=headers, timeout=30)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("success"):
-                user_data = data.get("data", {})
-                return {
-                    "quota": user_data.get("quota", 0),
-                    "used_quota": user_data.get("used_quota", 0),
-                    "username": user_data.get("username", ""),
-                    "id": user_data.get("id", 0),
-                    "raw": user_data,
-                }
-            else:
-                log("WARN", f"API 返回非成功: {data}")
-        else:
-            log("WARN", f"API HTTP {resp.status_code}: {resp.text[:200]}")
-    except Exception as e:
-        log("WARN", f"获取用户信息失败: {e}")
+    except requests.RequestException as exc:
+        raise CheckinError(f"用户信息请求失败（{type(exc).__name__}），请检查网络或服务状态") from exc
 
-    return None
+    if resp.status_code == 401:
+        raise CheckinError("用户信息接口 HTTP 401：认证被拒绝；请检查 SESSION 是否有效、属于当前站点且与 USER_ID 对应。若更新后仍失败，检查站点认证方式是否变化")
+    if resp.status_code == 403:
+        raise CheckinError("用户信息接口 HTTP 403：访问被拒绝，可能是防护拦截或权限问题")
+    if resp.status_code != 200:
+        raise CheckinError(f"用户信息接口 HTTP {resp.status_code}，请检查站点状态")
+    try:
+        data = resp.json()
+    except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+        raise CheckinError("用户信息接口未返回 JSON，可能被防护页面拦截或接口已变化") from exc
+    if not isinstance(data, dict) or data.get("success") is not True or not isinstance(data.get("data"), dict):
+        raise CheckinError("用户信息接口未确认登录成功，请检查认证信息及接口响应格式")
+    user_data = data["data"]
+    return {
+        "quota": user_data.get("quota"),
+        "used_quota": user_data.get("used_quota"),
+        "username": user_data.get("username", ""),
+        "id": user_data.get("id", 0),
+    }
+
 
 def do_check_in(session: requests.Session, headers: dict) -> bool:
-    """
-    调用签到接口 POST /api/user/sign_in
-    """
+    """仅在服务端明确报告签到成功或已签到时返回 True。"""
     url = f"{SITE_URL}/api/user/sign_in"
-
-    checkin_headers = headers.copy()
-    checkin_headers["Content-Type"] = "application/json"
-    checkin_headers["X-Requested-With"] = "XMLHttpRequest"
-
+    checkin_headers = {**headers, "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest"}
     try:
         resp = session.post(url, headers=checkin_headers, timeout=30)
-        log("INFO", f"签到接口响应: HTTP {resp.status_code}")
-
-        if resp.status_code == 200:
-            try:
-                result = resp.json()
-                if result.get("ret") == 1 or result.get("code") == 0 or result.get("success"):
-                    log("INFO", "✅ 签到成功！")
-                    return True
-                else:
-                    error_msg = result.get("msg", result.get("message", "Unknown error"))
-                    already_keywords = ["已经签到", "已签到", "重复签到", "already checked", "already signed"]
-                    if any(kw in str(error_msg).lower() for kw in already_keywords):
-                        log("INFO", "今日已签到过")
-                        return True
-                    log("WARN", f"签到失败: {error_msg}")
-                    return False
-            except json.JSONDecodeError:
-                if "success" in resp.text.lower():
-                    log("INFO", "✅ 签到成功！")
-                    return True
-                log("WARN", f"签到响应格式异常: {resp.text[:200]}")
-                return False
-        else:
-            log("WARN", f"签到失败: HTTP {resp.status_code}: {resp.text[:200]}")
-            return False
-    except Exception as e:
-        log("ERROR", f"签到请求异常: {e}")
-        return False
+    except requests.RequestException as exc:
+        raise CheckinError(f"签到请求失败（{type(exc).__name__}）；结果未知，请先在站点确认，避免重复操作") from exc
+    log("INFO", f"签到接口响应: HTTP {resp.status_code}")
+    if resp.status_code != 200:
+        raise CheckinError(f"签到接口 HTTP {resp.status_code}，未确认签到成功")
+    try:
+        result = resp.json()
+    except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+        raise CheckinError("签到接口未返回 JSON，未确认签到成功") from exc
+    if not isinstance(result, dict):
+        raise CheckinError("签到接口响应格式异常，未确认签到成功")
+    error_msg = str(result.get("msg") or result.get("message") or "")
+    already_keywords = ("已经签到", "已签到", "重复签到", "already checked", "already signed")
+    if any(keyword in error_msg.lower() for keyword in already_keywords):
+        log("INFO", "今日已签到过")
+        return True
+    # 显式失败的 success 不应被 code=0 等其他字段覆盖。
+    if result.get("success") is False:
+        raise CheckinError("签到接口返回失败，未确认签到成功")
+    if result.get("success") is True or (type(result.get("ret")) is int and result["ret"] == 1) or (type(result.get("code")) is int and result["code"] == 0):
+        log("INFO", "签到成功")
+        return True
+    raise CheckinError("签到接口未报告成功，可能已变化或请求未被接受")
 
 def format_balance(quota: int) -> str:
     """将 quota 转换为美元显示"""
@@ -303,9 +268,9 @@ def run_checkin():
     log("INFO", f"用户 ID: {USER_ID}")
     log("INFO", "=" * 50)
 
-    if not SESSION:
-        log("ERROR", "SESSION 未配置，请设置 SESSION 环境变量")
-        sys.exit(1)
+    missing = [name for name, value in (("USER_ID", USER_ID), ("SESSION", SESSION)) if not value]
+    if missing:
+        raise CheckinError("必填配置缺失：" + ", ".join(missing))
 
     # ---------- Step 1: 获取 WAF Cookie ----------
     waf_cookies = get_waf_cookies()
@@ -330,16 +295,6 @@ def run_checkin():
     log("INFO", "通过 API 验证登录状态...")
     user_info_1 = get_user_info(session, headers)
 
-    if not user_info_1:
-        log("ERROR", "API 验证失败，Session 可能已过期")
-        send_telegram(
-            f"❌ <b>Anyrouter 登录失败</b>\n"
-            f"👤 账户: {USER_ID}\n"
-            f"⏱️ 时间: {now_str}\n"
-            f"📝 原因: Session 已过期，请尽快更新 SESSION"
-        )
-        sys.exit(1)
-
     log("INFO", "✅ 登录成功！（API 验证通过）")
     username = user_info_1.get("username", "")
     log("INFO", f"用户名: {username}")
@@ -350,21 +305,27 @@ def run_checkin():
 
     # ---------- Step 4: 签到领币 ----------
     log("INFO", "执行签到领币...")
-    checkin_success = do_check_in(session, headers)
+    do_check_in(session, headers)
 
     # ---------- Step 5: 等待 3 秒后重新获取余额 ----------
     log("INFO", "等待 3 秒后重新获取余额...")
     time.sleep(3)
 
-    user_info_2 = get_user_info(session, headers)
-    second_balance = format_balance(user_info_2.get("quota", 0)) if user_info_2 else "N/A"
+    try:
+        user_info_2 = get_user_info(session, headers)
+    except CheckinError as exc:
+        log("WARN", f"签到后余额刷新失败: {exc}")
+        user_info_2 = None
+    second_balance = format_balance(user_info_2.get("quota")) if user_info_2 else "N/A"
     log("INFO", f"刷新后余额: {second_balance}")
     if user_info_2:
         log("INFO", f"API Quota: {user_info_2.get('quota')}, Used: {user_info_2.get('used_quota')}")
 
     # ---------- Step 6: 检查余额变化 ----------
-    balance_changed = first_balance != second_balance
-    if balance_changed:
+    balance_changed = user_info_2 is not None and first_balance != second_balance
+    if user_info_2 is None:
+        log("WARN", "余额刷新失败，无法比较余额")
+    elif balance_changed:
         log("INFO", f"✅ 余额发生变化: {first_balance} → {second_balance}")
     else:
         log("INFO", f"余额未变化: {first_balance}")
@@ -372,26 +333,19 @@ def run_checkin():
     # ---------- Step 7: 检查 Session 有效期 ----------
     remaining_days, need_update = check_session_expiry(SESSION)
 
-    # ---------- Step 8: 若 Session 即将过期，更新 GitHub Secret ----------
-    session_status = ""
-    if need_update:
-        log("WARN", "Session 即将过期，尝试更新 GitHub Secret...")
-        success = update_github_secret("SESSION", SESSION)
-        if success:
-            session_status = f"✅ Session 已自动更新（剩余 {remaining_days:.1f} 天）" if remaining_days else "✅ Session 已自动更新"
-        else:
-            session_status = f"⚠️ Session 剩余 {remaining_days:.1f} 天，Secret 更新失败，请手动更新" if remaining_days else "⚠️ Session 需手动更新"
+    # 不能用旧 Cookie 覆盖 GitHub Secret 来延长服务端会话。
+    if remaining_days is None:
+        session_status = "⚠️ Session 有效期未知；请在认证失败时更新"
+    elif need_update:
+        session_status = f"⚠️ 按时间戳估算还剩 {remaining_days:.1f} 天，请检查并手动更新 Session"
     else:
-        if remaining_days is not None:
-            session_status = f"✅ Session 有效（剩余 {remaining_days:.1f} 天）"
-        else:
-            session_status = "⚠️ Session 有效期未知"
+        session_status = f"Session 估算剩余 {remaining_days:.1f} 天，实际以服务端为准"
 
     # ---------- Step 9: 发送 Telegram 通知 ----------
     message = (
-        f"🎁 <b>Anyrouter 签到通知</b>\n\n"
-        f"👤 登录账户: {USER_ID}\n"
-        f"💰 昨日余额: {first_balance}\n"
+        f"🎁 <b>Anyrouter 签到成功或今日已签到</b>\n\n"
+        f"👤 登录账户: {html.escape(USER_ID)}\n"
+        f"💰 签到前余额: {first_balance}\n"
         f"💰 当前余额: {second_balance}\n"
         f"⏱️ 登录时间: {now_str}\n"
         f"📋 {session_status}"
@@ -407,16 +361,21 @@ def main():
     except KeyboardInterrupt:
         log("WARN", "用户中断")
         sys.exit(130)
-    except Exception as e:
-        error_msg = f"{type(e).__name__}: {e}"
-        log("ERROR", f"脚本执行出错: {error_msg}")
-        log("ERROR", traceback.format_exc())
+    except CheckinError as e:
+        error_msg = str(e)
+        log("ERROR", error_msg)
         send_telegram(
-            f"❌ <b>Anyrouter 脚本异常</b>\n"
-            f"👤 账户: {USER_ID}\n"
+            f"❌ <b>Anyrouter 签到失败</b>\n"
+            f"👤 账户: {html.escape(USER_ID)}\n"
             f"⏱️ 时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"📝 错误: {error_msg}"
+            f"📝 原因: {html.escape(error_msg)}"
         )
+        sys.exit(1)
+    except Exception as e:
+        # 外部异常可能包含 Cookie/Token；只记录类型，不回显凭据。
+        error_msg = f"脚本异常（{type(e).__name__}），请检查浏览器和运行环境"
+        log("ERROR", error_msg)
+        send_telegram(f"❌ <b>Anyrouter 脚本异常</b>\n📝 {html.escape(error_msg)}")
         sys.exit(1)
 
 if __name__ == "__main__":
