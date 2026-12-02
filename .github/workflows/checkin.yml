@@ -31,7 +31,7 @@ jobs:
       - name: Run check-in script
         env:
           USER_ID: ${{ secrets.USER_ID }}
-          SESSION: ${{ secrets.SESSION }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python app.py
